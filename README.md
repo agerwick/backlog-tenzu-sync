@@ -2,6 +2,11 @@
 
 Two-way sync between a [Backlog.md](https://github.com/MrLesk/Backlog.md) project and one Tenzu kanban board. Python 3.11+, standard library only.
 
+You can find Tenzu here:
+
+- https://github.com/BIRU-Scop/tenzu-back
+- https://github.com/BIRU-Scop/tenzu-front
+
 ## Setup per project
 
 ```bash
@@ -13,10 +18,6 @@ chmod 600 <project>/tenzu-sync.toml   # then fill in board_url, username, passwo
 ```
 
 The project folder is the folder containing the symlink (or `--project-dir`); it must contain `backlog/`. Link state is kept in `.tenzu-sync-state.json` there. Keep both files out of version control.
-You can find Tenzu here:
-
-- https://github.com/BIRU-Scop/tenzu-back
-- https://github.com/BIRU-Scop/tenzu-front
 
 ## Rules
 
