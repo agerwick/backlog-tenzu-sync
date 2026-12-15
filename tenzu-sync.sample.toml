@@ -1,0 +1,20 @@
+# Copy to <project>/tenzu-sync.toml (next to the tenzu-sync symlink) and run: chmod 600 tenzu-sync.toml
+# Keep the real file out of version control; it contains a password.
+
+board_url = "https://tenzu.example.org/workspace/<workspace-id>/project/<project-id>/kanban/main"
+username = "sync-user"
+password = "change-me"
+
+# Optional settings (defaults shown)
+# backlog_command = "backlog"
+# push_descriptions = true      # set false if Tenzu does not show REST-written descriptions properly
+# story_url_template = "{base}/workspace/{workspace}/project/{project}/story/{ref}"
+# download_attachments = true    # copy Tenzu story attachments into <attachments_dir>/<TASK-ID>/
+# upload_attachments = true      # upload new files from <attachments_dir>/<TASK-ID>/ to the linked story
+# attachments_dir = "backlog-attachments"   # relative to the project folder; keep it out of Git
+
+# Optional: Backlog status -> Tenzu column(s), only where the names differ (matching ignores case).
+# A list maps several columns to one status; the first column is used for tasks pushed to Tenzu.
+# This mapping suits Tenzu's default board (New, Ready, In progress, Done):
+# [status_map]
+# "To Do" = ["New", "Ready"]
