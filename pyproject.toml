@@ -1,0 +1,12 @@
+[project]
+name = "backlog-tenzu-sync"
+version = "0.1.0"
+description = "Synchronize a Backlog.md project with a Tenzu board"
+requires-python = ">=3.11"
+dependencies = [
+    "pycrdt>=0.14.13,<0.15",
+    "websockets>=15,<17",
+]
+
+[tool.uv]
+package = false

@@ -7,7 +7,7 @@ password = "change-me"
 
 # Optional settings (defaults shown)
 # backlog_command = "backlog"
-# push_descriptions = true      # set false if Tenzu does not show REST-written descriptions properly
+# push_descriptions = true       # false prevents writes to Tenzu descriptions; reads still run
 # story_url_template = "{base}/workspace/{workspace}/project/{project}/story/{ref}"
 # download_attachments = true    # copy Tenzu story attachments into <attachments_dir>/<TASK-ID>/
 # upload_attachments = true      # upload new files from <attachments_dir>/<TASK-ID>/ to the linked story

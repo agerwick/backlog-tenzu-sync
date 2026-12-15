@@ -13,11 +13,8 @@ How it works:
 - Links between tasks and stories, plus the last synced title/status/description,
   are cached in `.tenzu-sync-state.json` next to the config. The Backlog task also
   gets the story URL as a reference, so the link is visible to people.
-- Title and status: a field changed only on one side is copied to the other; if
-  both changed since the last sync, Backlog wins.
-- Description: Backlog -> Tenzu only. Tenzu's REST API does not return description
-  text, so a Tenzu-side edit is only detected (via descriptionUpdatedAt) and noted
-  as a Backlog comment that links to the story.
+- Title, description and status: one-sided edits are copied. Conflicting edits
+  require a source of truth. Descriptions use the story's collaborative editor document.
 - Comments: new comments on either side are copied to the other once.
 - Attachments: both ways, between a linked story and `backlog-attachments/<TASK-ID>/`
   (Backlog.md has no attachments). Story attachments are downloaded once and new
@@ -51,6 +48,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+if __name__ == "__main__" and Path(sys.argv[0]).is_symlink():
+    # Resolve the tool's interpreter, but keep the invoked symlink as the project selector.
+    tool_dir = Path(__file__).resolve().parent
+    python = tool_dir / ".venv" / "bin" / "python"
+    if not python.is_file() or not os.access(python, os.X_OK):
+        sys.exit(f"Missing tool environment. Run `uv sync` in {tool_dir}.")
+    if Path(sys.executable) != python:
+        os.execv(python, [str(python), *sys.argv])
+
+import tenzu_descriptions as descriptions
+
 try:
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
@@ -61,7 +69,6 @@ STATE_FILE_NAME = ".tenzu-sync-state.json"
 STATE_VERSION = 1
 PAGE_SIZE = 100
 HTTP_TIMEOUT_SECONDS = 30
-SYNC_COMMENT_AUTHOR = "@tenzu-sync"
 BOARD_URL_PATTERN = re.compile(
     r"^(?P<base>https?://[^/]+)/workspace/(?P<workspace>[^/]+)/project/(?P<project>[^/]+)"
     r"/kanban/(?P<workflow>[^/?#]+)/?$"
@@ -77,19 +84,24 @@ UNSAFE_FILENAME_CHARACTERS = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]')
 # --------------------------------------------------------------------------- pure logic
 
 
-def merge_field(backlog_value: Any, tenzu_value: Any, cached_value: Any) -> tuple[str, Any]:
-    """Decide how to reconcile one field using the value cached at the last sync.
+def merge_field(backlog_value: str, tenzu_value: str, cached_value: str | None,
+                *, cached_backlog_value: str | None = None) -> tuple[str, str] | None:
+    """Compare each side with its last synced value, defaulting to a shared baseline.
 
-    Returns ("none" | "push" | "pull", final_value). "push" writes to Tenzu,
-    "pull" writes to Backlog. When both sides changed (or nothing is cached), Backlog wins.
+    Returns ("none" | "push" | "pull", final_value), or None for a conflict.
     """
     if backlog_value == tenzu_value:
         return "none", backlog_value
-    backlog_changed = backlog_value != cached_value
-    tenzu_changed = tenzu_value != cached_value
-    if tenzu_changed and not backlog_changed:
+    if cached_backlog_value is None:
+        cached_backlog_value = cached_value
+    backlog_unchanged = backlog_value == cached_backlog_value
+    if backlog_unchanged and tenzu_value == cached_value:
+        return "none", backlog_value
+    if backlog_unchanged:
         return "pull", tenzu_value
-    return "push", backlog_value
+    if tenzu_value == cached_value:
+        return "push", backlog_value
+    return None
 
 
 def normalize_text(text: str) -> str:
@@ -371,8 +383,8 @@ def empty_link_state(ref: int) -> dict[str, Any]:
         "ref": ref,
         "title": None,
         "status": None,
-        "description_hash": None,
-        "tenzu_description_updated_at": None,
+        "synced_description_hash": None,
+        "synced_backlog_description_hash": None,
         "seen_backlog_comments": [],
         "seen_tenzu_comments": [],
         # Tenzu attachment id -> file name in the task's attachment folder (downloaded or uploaded).
@@ -421,6 +433,17 @@ class TenzuClient:
         )
         self._access = data["access"]
         self.username = data.get("username", self.username)
+
+    def read_description(self, project: str, ref: int) -> descriptions.Description:
+        if not self._access:
+            raise TenzuError("Not logged in")
+        return descriptions.read(self.base, project, ref, self._access)
+
+    def write_description(self, project: str, ref: int, expected: descriptions.Description,
+                          text: str) -> None:
+        if not self._access:
+            raise TenzuError("Not logged in")
+        descriptions.write(self.base, project, ref, self._access, expected, text)
 
     def _request(self, method: str, path: str, body: Any = None, auth: bool = True,
                  retry_login: bool = True, raw: bytes | None = None, content_type: str | None = None,
@@ -474,24 +497,15 @@ class TenzuClient:
                 return None
             raise
 
-    def create_story(self, workflow_id: str, title: str, description: str | None,
-                     status_id: str) -> dict[str, Any]:
+    def create_story(self, workflow_id: str, title: str, status_id: str) -> dict[str, Any]:
         body: dict[str, Any] = {"title": title, "statusId": status_id}
-        if description is not None:
-            body["description"] = description
         return self._request("POST", f"/api/v1/workflows/{workflow_id}/stories", body)
 
     def update_story(self, project_id: str, ref: int, version: int,
                      changes: dict[str, Any]) -> dict[str, Any]:
         path = f"/api/v1/projects/{project_id}/stories/{ref}"
-        try:
-            return self._request("PATCH", path, {"version": version, **changes})
-        except TenzuError:
-            # Someone saved the story since we read it. Backlog wins, so retry once on the new version.
-            current = self.story(project_id, ref)
-            if current is None:
-                raise
-            return self._request("PATCH", path, {"version": current["version"], **changes})
+        # A newer version must be compared with the shared baseline before writing.
+        return self._request("PATCH", path, {"version": version, **changes})
 
     def comments(self, project_id: str, ref: int) -> list[dict[str, Any]]:
         return self._paged(f"/api/v1/projects/{project_id}/stories/{ref}/comments")
@@ -579,7 +593,9 @@ class BacklogClient:
 
 
 class Sync:
-    def __init__(self, config: Config, dry_run: bool):
+    def __init__(self, config: Config, dry_run: bool, sources_of_truth: dict[str, str] | None = None,
+                 replace_rich: set[str] | None = None, default_source: str | None = None,
+                 replace_all_rich: bool = False):
         self.config = config
         self.dry_run = dry_run
         self.tenzu = TenzuClient(config)
@@ -592,6 +608,11 @@ class Sync:
         self.state = load_state(config.project_dir, self.board_key)
         self.changes = 0
         self.warnings = 0
+        self.sources_of_truth = sources_of_truth or {}
+        self.default_source = default_source
+        self.has_unresolved_conflicts = False
+        self.replace_rich = replace_rich or set()
+        self.replace_all_rich = replace_all_rich
 
     # -- helpers
 
@@ -604,6 +625,26 @@ class Sync:
     def warn(self, message: str) -> None:
         self.warnings += 1
         print(f"WARNING: {message}", flush=True)
+
+    def reconcile_field(
+        self, task_id: str, ref: int, field: str, backlog_value: str, tenzu_value: str,
+        baseline: str | None, *, backlog_baseline: str | None = None,
+    ) -> tuple[str, str] | None:
+        merged = merge_field(backlog_value, tenzu_value, baseline, cached_backlog_value=backlog_baseline)
+        if merged is not None:
+            return merged
+
+        source = self.sources_of_truth.get(task_id, self.default_source)
+        if source == "backlog":
+            return "push", backlog_value
+        if source == "tenzu":
+            return "pull", tenzu_value
+
+        self.has_unresolved_conflicts = True
+        reason = "no common baseline" if baseline is None else "both sides changed since last sync"
+        self.warn(f"{task_id} / Tz#{ref}: {field} conflict ({reason}); "
+                  f"use --source-of-truth {task_id}=backlog or --source-of-truth {task_id}=tenzu")
+        return None
 
     def tenzu_status_name(self, backlog_status: str) -> str:
         return self.config.tenzu_status_name(backlog_status)
@@ -626,8 +667,7 @@ class Sync:
         self.workflow_id = workflow["id"]
         self.status_ids = {status["name"].lower(): status["id"] for status in workflow["statuses"]}
         self.status_names = {status["id"]: status["name"] for status in workflow["statuses"]}
-        print(f"Syncing {self.config.project_dir} with {self.board_key} as {self.tenzu.username}",
-              flush=True)
+        print(f"Syncing {self.config.project_dir} with {self.board_key} as {self.tenzu.username}", flush=True)
 
         tasks = {task_id: self.backlog.task(task_id) for task_id in self.backlog.task_ids()}
         stories = {story["ref"]: story for story in self.tenzu.stories(self.workflow_id)}
@@ -639,11 +679,11 @@ class Sync:
         for task_id, link in list(links.items()):
             task = tasks.get(task_id)
             if task is None:
-                self.warn(f"{task_id} is linked to story #{link['ref']} but is no longer listed in Backlog")
+                self.warn(f"{task_id} is linked to Tz#{link['ref']} but is no longer listed in Backlog")
                 continue
             story = self.tenzu.story(self.project_id, link["ref"]) if link["ref"] in stories else None
             if story is None:
-                self.warn(f"{task_id} is linked to story #{link['ref']}, which is not on the board")
+                self.warn(f"{task_id} is linked to Tz#{link['ref']}, which is not on the board")
                 continue
             self.sync_pair(task, story, link)
 
@@ -658,6 +698,9 @@ class Sync:
             save_state(self.config.project_dir, self.state)
         print(f"Done: {self.changes} change(s), {self.warnings} warning(s)"
               + (" (dry run, nothing written)" if self.dry_run else ""), flush=True)
+        if self.has_unresolved_conflicts:
+            print("To use the same source of truth for all title, description and status conflicts, "
+                  "use --source-of-truth backlog or --source-of-truth tenzu.", flush=True)
         return 1 if self.warnings else 0
 
     # -- linking
@@ -673,7 +716,7 @@ class Sync:
                 match = pattern.match(reference)
                 if match and int(match.group(1)) in stories:
                     links[task_id] = empty_link_state(int(match.group(1)))
-                    print(f"Recovered link {task_id} <-> story #{match.group(1)} from its reference")
+                    print(f"Recovered link {task_id} <-> Tz#{match.group(1)} from its reference")
                     break
 
     def link_matching_titles(self, tasks, stories, links) -> None:
@@ -689,7 +732,7 @@ class Sync:
             ref = candidates.pop()
             # Also linked in memory during a dry run, so the follow-up field sync is shown.
             links[task_id] = empty_link_state(ref)
-            if self.act(f"Link {task_id} to existing story #{ref} with the same title"):
+            if self.act(f"Link {task_id} to existing story Tz#{ref} with the same title"):
                 self.backlog.edit(task_id, "--add-ref", self.config.story_url(ref))
 
     # -- creation
@@ -709,41 +752,43 @@ class Sync:
             f"Backlog:{task['status']}:{task['id']} {json.dumps(task['title'], ensure_ascii=False)}"
         ):
             return
-        description = task.get("description") or ""
         story = self.tenzu.create_story(
-            self.workflow_id, f"[{task['id']}] {task['title']}",
-            description if self.config.push_descriptions else None, status_id,
+            self.workflow_id, f"[{task['id']}] {task['title']}", status_id,
         )
         link = empty_link_state(story["ref"])
-        link.update(origin="backlog", title=task["title"], status=task["status"],
-                    description_hash=text_hash(description),
-                    tenzu_description_updated_at=story.get("descriptionUpdatedAt"))
+        link.update(origin="backlog", title=task["title"], status=task["status"])
         links[task["id"]] = link
         self.backlog.edit(task["id"], "--add-ref", self.config.story_url(story["ref"]))
+        self.sync_description(task, story["ref"], link)
         self.sync_comments(task, story, link)
         self.sync_attachments(task["id"], story["ref"], link)
-        print(f"  -> story #{story['ref']} {self.config.story_url(story['ref'])}", flush=True)
+        print(f"  -> Tz#{story['ref']} {self.config.story_url(story['ref'])}", flush=True)
 
     def create_task_for(self, story: dict[str, Any], links) -> None:
         tenzu_status = self.status_names.get(story["statusId"], "")
         status = self.backlog_status_name(tenzu_status)
         if not self.act(
             f"Create task in Backlog:{status} for "
-            f"Tenzu:{tenzu_status}:#{story['ref']} {json.dumps(story['title'], ensure_ascii=False)}"
+            f"Tenzu:{tenzu_status}:Tz#{story['ref']} {json.dumps(story['title'], ensure_ascii=False)}"
         ):
             return
         url = self.config.story_url(story["ref"])
-        description = f"Imported from Tenzu story #{story['ref']}: {url}"
+        try:
+            remote = self.tenzu.read_description(self.project_id, story["ref"])
+        except descriptions.DescriptionError as error:
+            self.warn(f"Tz#{story['ref']} not imported: {error}")
+            return
         task_id = self.backlog.create(
-            f"[Tz#{story['ref']}] {story['title']}", "-s", status, "-d", description, "--ref", url
+            f"[Tz#{story['ref']}] {story['title']}", "-s", status,
+            *(("-d", remote.text) if remote.text else ()), "--ref", url
         )
         detail = self.tenzu.story(self.project_id, story["ref"]) or story
         link = empty_link_state(story["ref"])
-        # Caching the placeholder's hash stops it from overwriting the Tenzu description.
-        link.update(origin="tenzu", title=story["title"], status=status, description_hash=text_hash(description),
-                    tenzu_description_updated_at=detail.get("descriptionUpdatedAt"))
+        link.update(origin="tenzu", title=story["title"], status=status)
         links[task_id] = link
-        self.sync_comments(self.backlog.task(task_id), detail, link)
+        task = self.backlog.task(task_id)
+        self.record_description_pull(task, story["ref"], remote.text, link)
+        self.sync_comments(task, detail, link)
         self.sync_attachments(task_id, story["ref"], link)
         print(f"  -> {task_id}", flush=True)
 
@@ -758,59 +803,51 @@ class Sync:
         tenzu_prefix = f"[{task_id}] " if origin == "backlog" else ""
         backlog_title = task["title"].removeprefix(backlog_prefix)
         tenzu_title = story["title"].removeprefix(tenzu_prefix)
-        _, title = merge_field(backlog_title, tenzu_title, link["title"])
-        desired_backlog_title = backlog_prefix + title
-        desired_tenzu_title = tenzu_prefix + title
-        title_applied = True
-        if task["title"] != desired_backlog_title:
-            if self.act(f"#{ref} -> {task_id}: title {desired_backlog_title!r}"):
-                self.backlog.edit(task_id, "-t", desired_backlog_title)
-            else:
-                title_applied = False
-        if story["title"] != desired_tenzu_title:
-            if self.act(f"{task_id} -> #{ref}: title {desired_tenzu_title!r}"):
-                story_changes["title"] = desired_tenzu_title
-            else:
-                title_applied = False
-        if title_applied:
-            link["title"] = title
+        title_merge = self.reconcile_field(task_id, ref, "title", backlog_title, tenzu_title, link["title"])
+        if title_merge is not None:
+            _, title = title_merge
+            desired_backlog_title = backlog_prefix + title
+            desired_tenzu_title = tenzu_prefix + title
+            if task["title"] != desired_backlog_title:
+                if self.act(f"Tz#{ref} -> {task_id}: title {desired_backlog_title!r}"):
+                    self.backlog.edit(task_id, "-t", desired_backlog_title)
+            if story["title"] != desired_tenzu_title:
+                if self.act(f"{task_id} -> Tz#{ref}: title {desired_tenzu_title!r}"):
+                    story_changes["title"] = desired_tenzu_title
+            if not self.dry_run:
+                link["title"] = title
 
         tenzu_status = self.backlog_status_name(story["status"]["name"])
-        action, status = merge_field(task["status"], tenzu_status, link["status"])
-        if action == "none":
-            link["status"] = status
-        elif action == "push":
-            status_id = self.status_id(status)
-            if status_id is None:
-                self.warn(
-                    f"No status change for Backlog:{task['status']}:{task_id}:{task['title']}: "
-                    f"no Tenzu column mapped for {status!r}"
-                )
-            elif self.act(
-                f"Move story in Tenzu:{self.status_names[status_id]} for "
-                f"Backlog:{status}:{task_id} {json.dumps(task['title'], ensure_ascii=False)}"
+        status_merge = self.reconcile_field(task_id, ref, "status", task["status"], tenzu_status, link["status"])
+        if status_merge is not None:
+            action, status = status_merge
+            if action == "none":
+                if not self.dry_run:
+                    link["status"] = status
+            elif action == "push":
+                status_id = self.status_id(status)
+                if status_id is None:
+                    self.warn(
+                        f"No status change for Backlog:{status}:{task_id}:{task['title']} / Tz#{ref}: "
+                        f"no Tenzu column mapped for {status!r}"
+                    )
+                elif self.act(
+                    f"Move Tz#{ref} to Tenzu:{self.status_names[status_id]} for "
+                    f"Backlog:{status}:{task_id} {json.dumps(task['title'], ensure_ascii=False)}"
+                ):
+                    story_changes["statusId"] = status_id
+                    link["status"] = status
+            elif action == "pull" and self.act(
+                f"Move task in Backlog:{status} for "
+                f"Tenzu:{story['status']['name']}:Tz#{ref} {json.dumps(story['title'], ensure_ascii=False)}"
             ):
-                story_changes["statusId"] = status_id
+                self.backlog.edit(task_id, "-s", status)
                 link["status"] = status
-        elif action == "pull" and self.act(
-            f"Move task in Backlog:{status} for "
-            f"Tenzu:{story['status']['name']}:#{ref} {json.dumps(story['title'], ensure_ascii=False)}"
-        ):
-            self.backlog.edit(task_id, "-s", status)
-            link["status"] = status
-
-        description = task.get("description") or ""
-        if self.config.push_descriptions and text_hash(description) != link["description_hash"]:
-            if self.act(f"{task_id} -> #{ref}: description"):
-                story_changes["description"] = description
-                link["description_hash"] = text_hash(description)
 
         if story_changes and not self.dry_run:
             story = self.tenzu.update_story(self.project_id, ref, story["version"], story_changes)
-            if "description" in story_changes:
-                link["tenzu_description_updated_at"] = story.get("descriptionUpdatedAt")
 
-        self.note_tenzu_description_edit(task_id, story, link)
+        self.sync_description(task, ref, link)
         self.sync_comments(task, story, link)
         self.sync_attachments(task_id, ref, link)
 
@@ -840,7 +877,7 @@ class Sync:
             target = free_attachment_path(folder, name)
             relative = target.relative_to(self.config.project_dir)
             if not self.act(
-                f"Download attachment from Tenzu:#{ref} {json.dumps(attachment.get('name'), ensure_ascii=False)}"
+                f"Download attachment from Tz#{ref} {json.dumps(attachment.get('name'), ensure_ascii=False)}"
                 f" to {relative} ({attachment.get('size', '?')} bytes)"
             ):
                 continue
@@ -848,7 +885,7 @@ class Sync:
                 folder.mkdir(parents=True, exist_ok=True)
                 self.tenzu.download_attachment(attachment_id, target)
             except (TenzuError, OSError) as error:
-                self.warn(f"Attachment {name!r} of story #{ref} not downloaded: {error}")
+                self.warn(f"Attachment {name!r} of Tz#{ref} not downloaded: {error}")
                 continue
             synced[attachment_id] = target.name
 
@@ -860,36 +897,73 @@ class Sync:
             size = source.stat().st_size
             relative = source.relative_to(self.config.project_dir)
             if size > MAX_UPLOAD_BYTES:
-                self.warn(f"{relative} not uploaded to story #{ref}: {size} bytes is over Tenzu's limit")
+                self.warn(f"{relative} not uploaded to Tz#{ref}: {size} bytes is over Tenzu's limit")
                 continue
             if not self.act(
-                f"Upload attachment to Tenzu:#{ref} for Backlog:{task_id} "
+                f"Upload attachment to Tz#{ref} for Backlog:{task_id} "
                 f"{json.dumps(source.name, ensure_ascii=False)} ({size} bytes)"
             ):
                 continue
             try:
                 created = self.tenzu.upload_attachment(self.project_id, ref, source)
             except (TenzuError, OSError) as error:
-                self.warn(f"{relative} not uploaded to story #{ref}: {error}")
+                self.warn(f"{relative} not uploaded to Tz#{ref}: {error}")
                 continue
             synced[str(created["id"])] = source.name
 
-    def note_tenzu_description_edit(self, task_id: str, story: dict[str, Any], link) -> None:
-        updated_at = story.get("descriptionUpdatedAt")
-        editor = story.get("descriptionUpdatedBy") or {}
-        if not updated_at or updated_at == link["tenzu_description_updated_at"]:
-            return
-        if editor.get("username") == self.tenzu.username:
-            link["tenzu_description_updated_at"] = updated_at
-            return
-        name = editor.get("fullName") or editor.get("username") or "someone"
-        text = (f"The description was edited in Tenzu by {name} at {updated_at}: "
-                f"{self.config.story_url(story['ref'])}. Tenzu descriptions are not synced back; "
-                "copy any changes into this task manually.")
-        if self.act(f"#{story['ref']} -> {task_id}: note Tenzu description edit by {name}"):
-            self.backlog.comment(task_id, text, SYNC_COMMENT_AUTHOR)
-            link["seen_backlog_comments"].append(text_hash(backlog_comment_safe(text)))
-            link["tenzu_description_updated_at"] = updated_at
+    def record_description_pull(self, task: dict[str, Any], ref: int, text: str, link: dict[str, Any]) -> None:
+        """Remember both representations so a Backlog conversion isn't mistaken for an edit."""
+        saved = descriptions.canonical(task.get("description") or "")
+        if saved != text:
+            self.warn(f"Tz#{ref} -> {task['id']}: Backlog did not retain the exact description")
+        link["synced_description_hash"] = hashlib.sha256(text.encode()).hexdigest()
+        link["synced_backlog_description_hash"] = hashlib.sha256(saved.encode()).hexdigest()
+
+    def sync_description(self, task: dict[str, Any], ref: int, link: dict[str, Any]) -> None:
+        task_id = task["id"]
+        local = descriptions.canonical(task.get("description") or "")
+        try:
+            remote = self.tenzu.read_description(self.project_id, ref)
+            local_hash = hashlib.sha256(local.encode()).hexdigest()
+            remote_hash = hashlib.sha256(remote.text.encode()).hexdigest()
+            baseline = link.get("synced_description_hash")
+            # The editor may contain a non-text embed even when its projection is empty.
+            if baseline is None and local and not (remote.text or remote.rich):
+                action = "push"
+            elif baseline is None and not local and remote.text:
+                action = "pull"
+            else:
+                merged = self.reconcile_field(
+                    task_id, ref, "description", local_hash, remote_hash, baseline,
+                    backlog_baseline=link.get("synced_backlog_description_hash"),
+                )
+                if merged is None:
+                    return
+                action, _ = merged
+            if action == "push":
+                if not self.config.push_descriptions:
+                    self.warn(f"{task_id} -> Tz#{ref}: description not pushed (push_descriptions=false)")
+                    return
+                if remote.rich and not self.replace_all_rich and task_id not in self.replace_rich:
+                    self.warn(f"{task_id} -> Tz#{ref}: replacement would discard rich content; "
+                              f"use --replace-rich-description {task_id} for this task or "
+                              "--replace-rich-descriptions for all tasks")
+                    return
+                if not self.act(f"{task_id} -> Tz#{ref}: description"):
+                    return
+                self.tenzu.write_description(self.project_id, ref, remote, local)
+                remote_hash = local_hash
+            elif action == "pull":
+                if not self.act(f"Tz#{ref} -> {task_id}: description"):
+                    return
+                self.backlog.edit(task_id, "-d", remote.text)
+                self.record_description_pull(self.backlog.task(task_id), ref, remote.text, link)
+                return
+            if not self.dry_run:
+                link["synced_description_hash"] = remote_hash
+                link["synced_backlog_description_hash"] = local_hash
+        except descriptions.DescriptionError as error:
+            self.warn(f"{task_id} / Tz#{ref}: {error}")
 
     def sync_comments(self, task: dict[str, Any], story: dict[str, Any], link) -> None:
         ref, task_id = story["ref"], task["id"]
@@ -905,7 +979,7 @@ class Sync:
                 f"{decode_tenzu_comment(comment['text'])}\n\n"
                 f"(From Tenzu story #{ref}, {comment['createdAt']})"
             )
-            if self.act(f"#{ref} -> {task_id}: comment by {author}"):
+            if self.act(f"Tz#{ref} -> {task_id}: comment by {author}"):
                 self.backlog.comment(task_id, text, f"@{author}")
                 link["seen_tenzu_comments"].append(comment["id"])
                 link["seen_backlog_comments"].append(text_hash(backlog_comment_safe(text)))
@@ -915,7 +989,7 @@ class Sync:
             if not text.strip() or text_hash(text) in seen_backlog:
                 continue
             author = comment_author(comment)
-            if self.act(f"{task_id} -> #{ref}: comment by {author}"):
+            if self.act(f"{task_id} -> Tz#{ref}: comment by {author}"):
                 created = self.tenzu.add_comment(
                     self.project_id, ref, f"{author} (Backlog {task_id}):\n\n{text}"
                 )
@@ -926,15 +1000,33 @@ class Sync:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Two-way sync between Backlog.md and a Tenzu board.")
     parser.add_argument("--dry-run", action="store_true", help="show what would change; write nothing")
+    parser.add_argument("--source-of-truth", action="append", default=[], metavar="[TASK=]SIDE",
+                        help="resolve title, description and status conflicts (backlog or tenzu), "
+                             "board-wide or for a specific task; task choices take precedence")
+    parser.add_argument("--replace-rich-description", action="append", default=[], metavar="TASK",
+                        help="permit replacing this task's rich Tenzu description; repeatable")
+    parser.add_argument("--replace-rich-descriptions", action="store_true",
+                        help="permit replacing rich Tenzu descriptions for all tasks")
     parser.add_argument("--project-dir", type=Path,
                         help="project folder (default: the folder containing the invoked symlink)")
     args = parser.parse_args(argv)
+    sources: dict[str, str] = {}
+    default_source = None
+    for choice in args.source_of_truth:
+        task_id, separator, side = choice.partition("=")
+        if not separator and choice in ("backlog", "tenzu") and default_source is None:
+            default_source = choice
+            continue
+        if not task_id or side not in ("backlog", "tenzu") or task_id in sources:
+            parser.error("--source-of-truth requires backlog or tenzu once board-wide, and at most one TASK=SIDE choice per task")
+        sources[task_id] = side
     # abspath, not resolve(): the symlink's folder is the project, not this tool's folder.
     project_dir = (args.project_dir or Path(os.path.abspath(sys.argv[0])).parent).absolute()
     if not (project_dir / "backlog").is_dir():
         raise SystemExit(f"{project_dir} has no backlog/ folder; pass --project-dir or run the symlink.")
     try:
-        return Sync(load_config(project_dir), dry_run=args.dry_run).run()
+        return Sync(load_config(project_dir), args.dry_run, sources, set(args.replace_rich_description),
+                    default_source, replace_all_rich=args.replace_rich_descriptions).run()
     except (TenzuError, RuntimeError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2

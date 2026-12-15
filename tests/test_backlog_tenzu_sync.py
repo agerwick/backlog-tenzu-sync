@@ -1,14 +1,18 @@
-"""Pins the conflict rules of the Backlog.md <-> Tenzu sync: Backlog wins when both sides changed."""
+"""Exercise Backlog.md <-> Tenzu sync and its initial and subsequent conflict rules."""
 
 import email.policy
 import http.server
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.request
+from contextlib import redirect_stdout
 from email.parser import BytesParser
+from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -24,6 +28,7 @@ from backlog_tenzu_sync import (  # noqa: E402
     decode_tenzu_comment,
     empty_link_state,
     encode_tenzu_comment,
+    main,
     merge_field,
     multipart_file_body,
     normalize_status_map,
@@ -32,6 +37,268 @@ from backlog_tenzu_sync import (  # noqa: E402
     text_hash,
     _DropAuthorizationOnForeignRedirect,
 )
+
+
+import tenzu_descriptions as descriptions
+
+
+class SymlinkLaunchTests(unittest.TestCase):
+    def test_launch_from_outside_project_uses_tool_environment_and_keeps_arguments(self):
+        tool = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(dir=tool) as directory:
+            root = Path(directory)
+            project = root / "project with spaces"
+            (project / "backlog").mkdir(parents=True)
+            launcher = project / "tenzu-sync"
+            launcher.symlink_to(tool / "backlog_tenzu_sync.py")
+            # Start the shebang with the base Python rather than the activated virtualenv.
+            (root / "python3").symlink_to(Path(sys.executable).resolve())
+            env = {**os.environ, "PATH": str(root), "PYTHONNOUSERSITE": "1"}
+            env.pop("PYTHONPATH", None)
+            result = subprocess.run([str(launcher), "--dry-run"], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertIn(f"Missing {project / 'tenzu-sync.toml'}", result.stderr)
+            help_result = subprocess.run(["./tenzu-sync", "--help"], cwd=project, env=env,
+                                         capture_output=True, text=True, timeout=10)
+            self.assertEqual(help_result.returncode, 0, help_result.stderr)
+            self.assertIn("--dry-run", help_result.stdout)
+
+
+class DescriptionSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.sync = object.__new__(Sync)
+        self.sync.project_id = "P"
+        self.sync.config = Mock(push_descriptions=True)
+        self.sync.backlog = Mock()
+        self.sync.tenzu = Mock()
+        self.sync.warn = Mock()
+        self.sync.changes = 0
+        self.sync.sources_of_truth = {}
+        self.sync.default_source = None
+        self.sync.replace_rich = set()
+        self.sync.replace_all_rich = False
+        self.sync.dry_run = False
+        self.link = {"description_hash": text_hash("local")}
+
+    def reconcile(self, local, remote, rich=False, *, saved=None):
+        self.sync.tenzu.read_description.return_value = descriptions.Description(remote, rich, b"rev")
+        self.sync.backlog.task.return_value = {"id": "T", "description": remote if saved is None else saved}
+        self.sync.sync_description({"id": "T", "description": local}, 15, self.link)
+
+    def test_normalized_pull_warns_once_and_later_tenzu_edit_still_syncs(self):
+        self.reconcile("original", "original")
+        self.reconcile("original", "edited\n", rich=True, saved="edited")
+        self.sync.warn.assert_called_once_with("Tz#15 -> T: Backlog did not retain the exact description")
+        self.sync.backlog.edit.assert_called_once_with("T", "-d", "edited\n")
+
+        self.reconcile("edited", "edited\n", rich=True)
+        self.sync.backlog.edit.assert_called_once()
+        self.sync.warn.assert_called_once()
+        self.sync.tenzu.write_description.assert_not_called()
+
+        self.reconcile("edited", "new text", rich=True)
+        self.sync.backlog.edit.assert_called_with("T", "-d", "new text")
+
+    def test_changes_to_both_normalized_copies_still_conflict(self):
+        self.reconcile("", "original\n", rich=True, saved="original")
+        self.sync.backlog.edit.reset_mock()
+        self.reconcile("Backlog edit", "Tenzu edit", rich=True)
+        self.assertIn("both sides changed since last sync", self.sync.warn.call_args.args[0])
+        self.sync.backlog.edit.assert_not_called()
+        self.sync.tenzu.write_description.assert_not_called()
+
+    def test_normalized_pull_is_quiet_after_reloading_state_and_local_edits_still_sync(self):
+        board = {"base": "https://example.test", "workspace": "W", "project": "P", "workflow": "main"}
+        task = {"id": "TP-15", "title": "Test", "status": "Done", "description": ""}
+        story = {"ref": 15, "title": "Test", "status": {"name": "Done"}, "totalComments": 0}
+        backlog = self.sync.backlog
+        backlog.task_ids.return_value = ["TP-15"]
+        backlog.task.return_value = task
+        backlog.edit.side_effect = lambda task_id, option, text: task.update(description=text.rstrip())
+        tenzu = self.sync.tenzu
+        tenzu.workflow.return_value = {"id": "workflow", "statuses": [{"name": "Done", "id": "done"}]}
+        tenzu.stories.return_value = [story]
+        tenzu.story.return_value = story
+        remote = descriptions.Description("From Tenzu\n", True, b"rev")
+        tenzu.read_description.return_value = remote
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Config(Path(directory), board, "u", "p", download_attachments=False, upload_attachments=False)
+            first = Sync(config, dry_run=False)
+            first.state["links"]["TP-15"] = empty_link_state(15)
+            first.backlog, first.tenzu = backlog, tenzu
+            self.assertEqual(first.run(), 1)
+            backlog.edit.assert_called_once_with("TP-15", "-d", remote.text)
+
+            second = Sync(config, dry_run=False, replace_all_rich=True)
+            second.backlog, second.tenzu = backlog, tenzu
+            self.assertEqual(second.run(), 0)
+            self.assertEqual(second.changes, 0)
+            backlog.edit.assert_called_once()
+            tenzu.write_description.assert_not_called()
+
+            task["description"] = "Backlog edit"
+            third = Sync(config, dry_run=False, replace_all_rich=True)
+            third.backlog, third.tenzu = backlog, tenzu
+            self.assertEqual(third.run(), 0)
+            tenzu.write_description.assert_called_once_with("P", 15, remote, "Backlog edit")
+
+    def test_first_disagreement_needs_choice_and_rich_replacement_needs_separate_consent(self):
+        self.reconcile("local", "remote", True)
+        self.assertIn("--source-of-truth T=tenzu", self.sync.warn.call_args.args[0])
+        self.sync.sources_of_truth["T"] = "backlog"
+        self.reconcile("local", "remote", True)
+        self.assertIn("--replace-rich-description T", self.sync.warn.call_args.args[0])
+        self.assertIn("--replace-rich-descriptions for all tasks", self.sync.warn.call_args.args[0])
+        self.assertNotIn("synced_description_hash", self.link)
+        self.sync.tenzu.write_description.assert_not_called()
+        self.sync.replace_rich.add("T")
+        self.reconcile("local", "remote", True)
+        self.sync.tenzu.write_description.assert_called_once()
+
+    def test_board_wide_override_permits_pushes_for_multiple_tasks_but_not_dry_run_writes(self):
+        self.sync.default_source = "backlog"
+        self.sync.replace_all_rich = True
+        self.sync.tenzu.read_description.return_value = descriptions.Description("remote", True, b"rev")
+        for dry_run in (True, False):
+            self.sync.dry_run = dry_run
+            for task_id in ("T", "U"):
+                self.sync.sync_description({"id": task_id, "description": "local"}, 15, {})
+            self.assertEqual(self.sync.tenzu.write_description.call_count, 0 if dry_run else 2)
+        self.sync.warn.assert_not_called()
+
+    def test_board_wide_override_does_not_resolve_conflicts_or_enable_disabled_pushes(self):
+        self.sync.replace_all_rich = True
+        self.reconcile("local", "remote", True)
+        self.assertIn("description conflict", self.sync.warn.call_args.args[0])
+        self.sync.default_source = "backlog"
+        self.sync.config.push_descriptions = False
+        self.reconcile("local", "remote", True)
+        self.assertIn("push_descriptions=false", self.sync.warn.call_args.args[0])
+        self.sync.tenzu.write_description.assert_not_called()
+
+    def test_select_tenzu_then_propagate_one_sided_clear_even_when_backlog_is_preferred(self):
+        self.sync.default_source = "tenzu"
+        self.reconcile("local", "remote", True)
+        self.sync.backlog.edit.assert_called_with("T", "-d", "remote")
+        self.sync.default_source = "backlog"
+        self.reconcile("remote", "")
+        self.sync.backlog.edit.assert_called_with("T", "-d", "")
+
+    def test_later_description_conflict_waits_for_a_choice_even_if_one_side_clears(self):
+        self.reconcile("common", "common")
+        before = self.link.copy()
+
+        self.reconcile("Backlog edit", "")
+
+        self.assertIn("description conflict (both sides changed since last sync)",
+                      self.sync.warn.call_args.args[0])
+        self.sync.backlog.edit.assert_not_called()
+        self.sync.tenzu.write_description.assert_not_called()
+        self.assertEqual(self.link, before)
+
+        self.sync.sources_of_truth["T"] = "tenzu"
+        self.sync.dry_run = True
+        self.reconcile("Backlog edit", "")
+        self.sync.backlog.edit.assert_not_called()
+        self.assertEqual(self.link, before)
+
+        self.sync.dry_run = False
+        self.reconcile("Backlog edit", "")
+        self.sync.backlog.edit.assert_called_once_with("T", "-d", "")
+        self.assertNotEqual(self.link, before)
+
+    def test_failed_or_previewed_write_never_advances_baseline(self):
+        self.reconcile("a b", "a b", True)
+        before = self.link.copy()
+        self.sync.dry_run = True
+        self.reconcile("a\nb", "a b")
+        self.sync.tenzu.write_description.assert_not_called()
+        self.sync.dry_run = False
+        self.sync.tenzu.write_description.side_effect = descriptions.DescriptionError("readback failed")
+        self.reconcile("a\nb", "a b")
+        self.sync.tenzu.write_description.assert_called_once()
+        self.assertEqual(self.link, before)
+
+    def test_binary_replace_roundtrip_from_empty_through_multiline_and_clear(self):
+        from pycrdt import Doc, handle_sync_message
+        server = Doc()
+        for value in ("one\n\ntwo\n", "replacement", ""):
+            client = Doc()
+            client.apply_update(server.get_update())
+            update = descriptions.replace_update(client, value)
+            handle_sync_message(update[1:], server)
+            saved = descriptions.snapshot(server)
+            self.assertEqual(saved.text, value)
+            self.assertFalse(saved.rich)
+
+    def test_write_waits_for_save_and_reopens_document_to_verify(self):
+        from contextlib import contextmanager
+        from pycrdt import Doc, handle_sync_message
+
+        server = Doc()
+        sessions = []
+
+        @contextmanager
+        def connect(*args):
+            replies = []
+            socket = Mock()
+            sessions.append(socket)
+
+            def send(message):
+                if isinstance(message, bytes):
+                    response = handle_sync_message(message[1:], server)
+                    if response is not None:
+                        replies.append(response)
+                else:
+                    self.assertEqual(json.loads(message), {"command": "save_now"})
+                    replies.append('{"type":"save_status","status":"saved"}')
+
+            socket.send.side_effect = send
+            socket.recv.side_effect = lambda timeout: replies.pop(0)
+            yield socket
+
+        with patch.object(descriptions, "connection", connect):
+            descriptions.write("https://example.test", "P", 1, "token",
+                               descriptions.snapshot(server), "a\n\nb")
+        self.assertEqual([s.send.call_count for s in sessions], [3, 1])
+        self.assertEqual(descriptions.snapshot(server).text, "a\n\nb")
+
+    def test_marked_text_is_readable_but_protected_from_replacement(self):
+        from pycrdt import Doc, XmlFragment
+        doc = Doc()
+        descriptions.replace_update(doc, "plain")
+        group = doc.get(descriptions.DOCUMENT_ROOT, type=XmlFragment).children[0]
+        text = group.children[0].children[0].children[0]
+        text.insert(5, " bold", {"bold": {}})
+        result = descriptions.snapshot(doc)
+        self.assertEqual(result.text, "plain bold")
+        self.assertTrue(result.rich)
+
+
+class DescriptionProtocolTests(unittest.TestCase):
+    def test_reads_binary_description_without_sending_updates(self):
+        from pycrdt import Doc, XmlElement, XmlFragment, XmlText, create_sync_message, handle_sync_message
+
+        from tenzu_descriptions import DOCUMENT_ROOT, snapshot, receive_document
+
+        def block(text):
+            return XmlElement("blockContainer", contents=[
+                XmlElement("paragraph", contents=[XmlText(text)]),
+            ])
+
+        server = Doc({DOCUMENT_ROOT: XmlFragment([
+            XmlElement("blockGroup", contents=[block("First line"), block("Café & tea")]),
+        ])})
+        request = create_sync_message(Doc())
+        socket = Mock()
+        socket.recv.side_effect = [create_sync_message(server), handle_sync_message(request[1:], server)]
+
+        document = receive_document(socket)
+
+        self.assertEqual(snapshot(document).text,
+                         "First line\nCafé & tea")
+        socket.send.assert_called_once_with(request)
 
 
 class AttachmentTests(unittest.TestCase):
@@ -219,7 +486,11 @@ class TitlePrefixTests(unittest.TestCase):
         self.sync.tenzu = Mock()
         self.sync.sync_comments = Mock()
         self.sync.sync_attachments = Mock()
-        self.sync.note_tenzu_description_edit = Mock()
+        self.sync.tenzu.read_description.return_value = descriptions.Description("", False, b"")
+        self.sync.sources_of_truth = {}
+        self.sync.default_source = None
+        self.sync.warnings = 0
+        self.sync.has_unresolved_conflicts = False
 
     def test_new_backlog_task_creates_prefixed_story_and_preserves_original(self):
         self.sync.tenzu.create_story.return_value = {"ref": 6}
@@ -227,7 +498,7 @@ class TitlePrefixTests(unittest.TestCase):
         links = {}
         self.sync.create_story_for(task, links)
         self.sync.tenzu.create_story.assert_called_once_with(
-            "workflow", "[TASK-004] Task from backlog", None, "done-id"
+            "workflow", "[TASK-004] Task from backlog", "done-id"
         )
         self.assertEqual(links["TASK-004"]["origin"], "backlog")
         self.assertEqual(links["TASK-004"]["title"], "Task from backlog")
@@ -240,19 +511,44 @@ class TitlePrefixTests(unittest.TestCase):
         self.sync.tenzu.story.return_value = {"ref": 6}
         story = {"ref": 6, "title": "Story from Tenzu", "statusId": "done-id"}
         links = {}
+        self.sync.tenzu.read_description.return_value = descriptions.Description("from editor", True, b"")
+        self.sync.backlog.task.return_value = {"description": "from editor"}
         self.sync.create_task_for(story, links)
+        self.assertIn("from editor", self.sync.backlog.create.call_args.args)
         self.assertEqual(self.sync.backlog.create.call_args.args[0], "[Tz#6] Story from Tenzu")
         self.sync.tenzu.update_story.assert_not_called()
         self.assertEqual(links["TASK-004"]["origin"], "tenzu")
         self.assertEqual(links["TASK-004"]["title"], "Story from Tenzu")
 
-    def sync_titles(self, origin, backlog_title, tenzu_title, cached="Old", dry_run=False):
+    def test_imported_story_has_reference_but_no_placeholder_description(self):
+        self.sync.backlog.create.return_value = "TASK-004"
+        self.sync.backlog.task.return_value = {}
+        self.sync.tenzu.story.return_value = {"ref": 6}
+        story = {"ref": 6, "title": "Story from Tenzu", "statusId": "done-id"}
+        links = {}
+
+        self.sync.create_task_for(story, links)
+
+        self.sync.backlog.create.assert_called_once_with(
+            "[Tz#6] Story from Tenzu", "-s", "Done", "--ref",
+            "https://example.test/workspace/W/project/P/story/6",
+        )
+        self.sync.config.push_descriptions = True
+        self.sync.sync_pair(
+            {"id": "TASK-004", "title": "[Tz#6] Story from Tenzu", "status": "Done"},
+            {"ref": 6, "title": "Story from Tenzu", "status": {"name": "Done"}, "version": 1},
+            links["TASK-004"],
+        )
+        self.sync.tenzu.update_story.assert_not_called()
+
+    def sync_titles(self, origin, backlog_title, tenzu_title, cached="Old", dry_run=False,
+                    description=""):
         self.sync.dry_run = dry_run
         link = empty_link_state(6)
         link.update(title=cached, status="Done")
         if origin is not None:
             link["origin"] = origin
-        task = {"id": "TASK-004", "title": backlog_title, "status": "Done"}
+        task = {"id": "TASK-004", "title": backlog_title, "status": "Done", "description": description}
         story = {"ref": 6, "title": tenzu_title, "status": {"name": "Done"}, "version": 1}
         self.sync.tenzu.update_story.return_value = story
         self.sync.sync_pair(task, story, link)
@@ -275,13 +571,52 @@ class TitlePrefixTests(unittest.TestCase):
         self.sync.backlog.edit.assert_called_once_with("TASK-004", "-t", "New")
         self.sync.tenzu.update_story.assert_not_called()
 
-    def test_backlog_wins_conflict_and_keeps_tenzu_origin_prefix(self):
+    def test_board_default_resolves_later_title_conflict_and_keeps_origin_prefix(self):
+        self.sync.default_source = "backlog"
         link = self.sync_titles("tenzu", "[Tz#6] Backlog edit", "Tenzu edit")
         self.sync.tenzu.update_story.assert_called_once_with(
             "P", 6, 1, {"title": "Backlog edit"}
         )
         self.sync.backlog.edit.assert_not_called()
         self.assertEqual(link["title"], "Backlog edit")
+
+    def test_unresolved_title_conflict_leaves_both_titles_and_baseline_untouched(self):
+        for baseline in (None, "Old"):
+            with self.subTest(baseline=baseline), patch.object(self.sync, "warn") as warn:
+                link = self.sync_titles(None, "Backlog title", "Tenzu title", cached=baseline)
+                self.assertIn("--source-of-truth TASK-004=tenzu", warn.call_args.args[0])
+                self.assertTrue(self.sync.has_unresolved_conflicts)
+                self.assertEqual(link["title"], baseline)
+                self.sync.backlog.edit.assert_not_called()
+                self.sync.tenzu.update_story.assert_not_called()
+
+    def test_story_update_failure_is_not_retried_on_an_unreviewed_story_version(self):
+        client = TenzuClient(self.sync.config)
+        for changes in ({"title": "New"}, {"statusId": "done-id"}):
+            with self.subTest(changes=changes):
+                with patch.object(client, "_request", side_effect=TenzuError("PATCH failed")) as request:
+                    with self.assertRaisesRegex(TenzuError, "PATCH failed"):
+                        client.update_story("P", 6, 1, changes)
+                request.assert_called_once_with("PATCH", "/api/v1/projects/P/stories/6", {"version": 1, **changes})
+
+    def test_per_task_choice_overrides_board_default_for_both_fields(self):
+        self.sync.default_source = "backlog"
+        self.sync.sources_of_truth["TASK-004"] = "tenzu"
+        self.sync.tenzu.read_description.return_value = descriptions.Description("Tenzu body", False, b"")
+        self.sync.backlog.task.return_value = {"description": "Tenzu body"}
+        link = self.sync_titles("tenzu", "[Tz#6] Local", "Remote", cached=None, description="Backlog body")
+        self.assertEqual(self.sync.backlog.edit.call_args_list, [
+            unittest.mock.call("TASK-004", "-t", "[Tz#6] Remote"),
+            unittest.mock.call("TASK-004", "-d", "Tenzu body"),
+        ])
+        self.assertEqual(link["title"], "Remote")
+        self.sync.tenzu.update_story.assert_not_called()
+        self.sync.tenzu.write_description.assert_not_called()
+
+    def test_board_default_resolves_initial_titles(self):
+        self.sync.default_source = "backlog"
+        self.sync_titles("backlog", "Local", "[TASK-004] Remote", cached=None)
+        self.sync.tenzu.update_story.assert_called_once_with("P", 6, 1, {"title": "[TASK-004] Local"})
 
     def test_tenzu_origin_edit_updates_backlog_copy_with_prefix(self):
         self.sync_titles("tenzu", "[Tz#6] Old", "New")
@@ -313,6 +648,30 @@ class TitlePrefixTests(unittest.TestCase):
                          cached="[TASK-004] Old")
         self.sync.tenzu.update_story.assert_not_called()
         self.sync.backlog.edit.assert_not_called()
+
+
+class SourceOfTruthCliTests(unittest.TestCase):
+    def test_board_and_task_options_can_be_combined(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "backlog").mkdir()
+            with patch("backlog_tenzu_sync.load_config"), patch("backlog_tenzu_sync.Sync") as sync:
+                sync.return_value.run.return_value = 0
+                result = main(["--project-dir", directory, "--dry-run",
+                               "--source-of-truth", "TASK-005=tenzu", "--source-of-truth", "backlog"])
+        self.assertEqual(result, 0)
+        self.assertEqual(sync.call_args.args[2:], ({"TASK-005": "tenzu"}, set(), "backlog"))
+        self.assertFalse(sync.call_args.kwargs["replace_all_rich"])
+
+    def test_rich_replacement_flags_can_be_used_together(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "backlog").mkdir()
+            with patch("backlog_tenzu_sync.load_config"), patch("backlog_tenzu_sync.Sync") as sync:
+                sync.return_value.run.return_value = 0
+                result = main(["--project-dir", directory, "--dry-run",
+                               "--replace-rich-descriptions", "--replace-rich-description", "TASK-005"])
+        self.assertEqual(result, 0)
+        self.assertEqual(sync.call_args.args[3], {"TASK-005"})
+        self.assertTrue(sync.call_args.kwargs["replace_all_rich"])
 
 
 class CommentFormatTests(unittest.TestCase):
@@ -413,6 +772,68 @@ class StatusMapTests(unittest.TestCase):
         self.assertEqual(config_with({}).backlog_status_name("In progress"), "In Progress")
 
 
+class StatusSyncTests(unittest.TestCase):
+    def run_sync(self, baseline, *, default_source=None, task_source=None):
+        config = config_with({"To Do": ["New", "Ready"]})
+        config.board = {"base": "https://example.test", "workspace": "W", "project": "P", "workflow": "main"}
+        config.upload_attachments = config.download_attachments = False
+        link = empty_link_state(9)
+        link.update(title="Same title", status=baseline)
+        with patch("backlog_tenzu_sync.load_state", return_value={"links": {"TASK-005": link}}):
+            sync = Sync(config, dry_run=False, default_source=default_source,
+                        sources_of_truth={"TASK-005": task_source} if task_source else None)
+        task = {"id": "TASK-005", "title": "Same title", "status": "To Do"}
+        story = {"ref": 9, "title": "Same title", "version": 1, "status": {"name": "Done"}, "totalComments": 0}
+        sync.backlog = Mock()
+        sync.backlog.task_ids.return_value = [task["id"]]
+        sync.backlog.task.return_value = task
+        sync.tenzu = Mock(username="sync-user")
+        sync.tenzu.workflow.return_value = {
+            "id": "workflow", "statuses": [{"id": name.lower(), "name": name} for name in ("New", "Ready", "Done")],
+        }
+        sync.tenzu.stories.return_value = [story]
+        sync.tenzu.story.return_value = story
+        sync.tenzu.update_story.return_value = story
+        sync.tenzu.read_description.return_value = descriptions.Description("", False, b"")
+        output = StringIO()
+        with redirect_stdout(output), patch("backlog_tenzu_sync.save_state"):
+            result = sync.run()
+        return result, output.getvalue(), link, sync
+
+    def test_unresolved_status_conflicts_show_story_reference_and_source_choices(self):
+        for baseline, reason in ((None, "no common baseline"), ("In Progress", "both sides changed since last sync")):
+            with self.subTest(baseline=baseline):
+                result, output, link, sync = self.run_sync(baseline)
+                self.assertEqual(result, 1)
+                self.assertIn(f"TASK-005 / Tz#9: status conflict ({reason})", output)
+                self.assertIn("--source-of-truth TASK-005=backlog or --source-of-truth TASK-005=tenzu", output)
+                self.assertIn("--source-of-truth backlog or --source-of-truth tenzu", output)
+                self.assertEqual(link["status"], baseline)
+                sync.tenzu.update_story.assert_not_called()
+                sync.backlog.edit.assert_not_called()
+
+    def test_board_wide_backlog_choice_uses_first_mapped_column(self):
+        result, output, link, sync = self.run_sync("In Progress", default_source="backlog")
+        self.assertEqual(result, 0)
+        self.assertIn("Move Tz#9 to Tenzu:New", output)
+        sync.tenzu.update_story.assert_called_once_with("P", 9, 1, {"statusId": "new"})
+        self.assertEqual(link["status"], "To Do")
+
+    def test_per_task_tenzu_choice_overrides_board_default_for_status(self):
+        result, output, link, sync = self.run_sync("In Progress", default_source="backlog", task_source="tenzu")
+        self.assertEqual(result, 0)
+        self.assertIn("Tenzu:Done:Tz#9", output)
+        sync.backlog.edit.assert_called_once_with("TASK-005", "-s", "Done")
+        sync.tenzu.update_story.assert_not_called()
+        self.assertEqual(link["status"], "Done")
+
+    def test_one_sided_status_edit_syncs_even_when_other_side_is_preferred(self):
+        result, _, link, sync = self.run_sync("Done", default_source="tenzu")
+        self.assertEqual(result, 0)
+        sync.tenzu.update_story.assert_called_once_with("P", 9, 1, {"statusId": "new"})
+        self.assertEqual(link["status"], "To Do")
+
+
 class MergeFieldTests(unittest.TestCase):
     def test_equal_values_need_no_action(self):
         self.assertEqual(merge_field("A", "A", "old"), ("none", "A"))
@@ -422,12 +843,6 @@ class MergeFieldTests(unittest.TestCase):
 
     def test_change_only_in_backlog_is_pushed_to_tenzu(self):
         self.assertEqual(merge_field("new", "old", "old"), ("push", "new"))
-
-    def test_backlog_wins_when_both_sides_changed(self):
-        self.assertEqual(merge_field("backlog", "tenzu", "old"), ("push", "backlog"))
-
-    def test_backlog_wins_when_nothing_is_cached_yet(self):
-        self.assertEqual(merge_field("backlog", "tenzu", None), ("push", "backlog"))
 
 
 class HelperTests(unittest.TestCase):

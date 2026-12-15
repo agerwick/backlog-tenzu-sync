@@ -1,1 +1,6 @@
 __*__
+.venv-description/
+.venv/
+tmp/
+tenzu-sync.toml
+.tenzu-sync-state.json

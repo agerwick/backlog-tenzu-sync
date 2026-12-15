@@ -1,55 +1,66 @@
 # backlog-tenzu-sync
 
-Two-way sync between a [Backlog.md](https://github.com/MrLesk/Backlog.md) project and one Tenzu kanban board. Python 3.11+, standard library only.
+Sync a [Backlog.md](https://github.com/MrLesk/Backlog.md) project with a Tenzu kanban board. You need the `backlog` CLI on your PATH, Python 3.11 or newer, and access to a Tenzu 3.2 board over HTTPS, including its collaboration WebSocket.
 
-You can find Tenzu here:
+## Install and run
 
-- https://github.com/BIRU-Scop/tenzu-back
-- https://github.com/BIRU-Scop/tenzu-front
-
-## Setup per project
+Use [uv](https://docs.astral.sh/uv/getting-started/installation/) to install the Python dependencies. One installation can serve several projects:
 
 ```bash
-ln -s ~/path/to/backlog-tenzu-sync/backlog_tenzu_sync.py <project>/tenzu-sync
-cp ~/path/to/backlog-tenzu-sync/tenzu-sync.sample.toml <project>/tenzu-sync.toml
-chmod 600 <project>/tenzu-sync.toml   # then fill in board_url, username, password
-<project>/tenzu-sync --dry-run
-<project>/tenzu-sync
+tool="$HOME/wrk/tools/backlog-tenzu-sync"  # tool checkout
+project="$HOME/wrk/test"  # project containing backlog/
+uv sync --project "$tool"
+ln -s "$tool/backlog_tenzu_sync.py" "$project/tenzu-sync"
+install -m 600 "$tool/tenzu-sync.sample.toml" "$project/tenzu-sync.toml"  # first setup only
 ```
 
-The project folder is the folder containing the symlink (or `--project-dir`); it must contain `backlog/`. Link state is kept in `.tenzu-sync-state.json` there. Keep both files out of version control.
-
-## Rules
-
-| What | Direction | Conflict |
-|---|---|---|
-| Title, status | both ways | Backlog wins if both changed since the last sync |
-| Description | both ways | Not functional yet |
-| Comments | both ways, copied once | — |
-| Attachments | both ways between the story and `backlog-attachments/<task-id>/`, each file once | Local files are never overwritten; a clash gets a ` (2)` suffix |
-| New items | unlinked tasks become stories, unlinked stories become tasks | Same title (ignoring case, one candidate) links instead |
-
-Backlog.md has no attachments, so `backlog-attachments/<task-id>/` (e.g. `backlog-attachments/TASK-005/`) is the standard place for a task's files, including for tasks with no story. Every run checks each linked story: new story attachments are downloaded and new files in the folder (not hidden files or sub-folders; at most 100 MiB) are uploaded. The sync records which Tenzu attachment matches which local file, so nothing is sent back, including for links made before attachments were supported. Nothing is deleted on either side, and a deleted downloaded file is not fetched again. An edited file is not re-uploaded, and a renamed one counts as new. Set `download_attachments` / `upload_attachments = false` or change `attachments_dir` in `tenzu-sync.toml`. Add the folder to `.gitignore` unless you want the files committed.
-
-New copies identify their origin in the title: a Tenzu story created from `TASK-004` starts with `[TASK-004]`, while a Backlog task created from Tenzu story 6 starts with `[Tz#6]`. Original titles and existing links are unchanged. Title edits sync without duplicating prefixes; removing a copy's prefix causes it to be restored. Origin is stored in the sync state, so keep that file when recovering links.
-
-Status names must match the Tenzu column names (ignoring case) unless mapped in `[status_map]`. A status may map to several columns, e.g. `"To Do" = ["New", "Ready"]`: both columns read back as To Do, moving a story between them is not a change, and tasks pushed to Tenzu go to the first column. A column may belong to only one status. Nothing is ever deleted; missing counterparts are reported as warnings. Each task gets the story URL as a reference, so links can be rebuilt if the state file is lost.
-
-An unmapped Backlog status is not created in Tenzu: the task remains unchanged and unlinked, with a warning on each run until its status is mapped. Action logs show the destination first and identify the source as `Backlog:<status>:<task-id> "<title>"` or `Tenzu:<status>:#<ref> "<title>"`.
-
-Exit codes: 0 OK, 1 finished with warnings, 2 error.
-
-## Limits
-
-- Tenzu's REST API does not return description text, so Tenzu-side description edits cannot be copied back.
-- Tenzu's REST API accepts updates to the description, but does not update the description displayed in Tenzu
-- Comments use Tenzu's BlockNote JSON format on the wire. The sync extracts readable text for Backlog and wraps outgoing text in editor paragraphs; rich-text styling is not preserved. Unsupported inline content stops the sync rather than silently dropping it.
-- Comments already recorded as synced are not replayed after a format fix. Repair old JSON/blank comments manually; do not delete the sync state, which could duplicate comments and other items.
-- The attachment list is fetched for every linked story on each run. A file added by hand with the same name as a story attachment that has not been downloaded yet is not matched: the story copy is downloaded as ` (2)` and the local file is uploaded.
-- Do not run two syncs at the same time.
-
-## Tests
+Set `board_url`, `username`, and `password` in the project config (`tenzu-sync.toml`). Keep it and `.tenzu-sync-state.json` out of Git. The state pairs task IDs with story numbers and records which changes have been copied. Keep a backup and run only one sync at a time.
 
 ```bash
-python3 -m unittest discover -s tests
+cd "$project"
+./tenzu-sync --dry-run
+./tenzu-sync
+```
+
+The symlink uses the tool checkout's `.venv` and selects the project containing the symlink, even when invoked from another directory. No environment activation is needed. Alternatively, from the tool checkout, run `uv run python backlog_tenzu_sync.py --project-dir "$project"`. A dry run previews changes without editing either system or saving state. Exit codes: `0` success, `1` finished with warnings, `2` error.
+
+## Sync conflicts
+
+A title, description, or status conflicts when both sides change that field to different values since they last agreed. Without a shared baseline, different values also conflict, except that an empty description is filled from the other side. One-sided edits, including clearing a previously synced description, propagate automatically. Statuses are compared after applying the column mapping.
+
+Conflicting fields are left unchanged unless you select a `--source-of-truth` for that run. The same choice applies to all three fields. Set a board-wide default (`backlog` or `tenzu`), choose for individual tasks, or combine them:
+
+```bash
+./tenzu-sync --dry-run --source-of-truth backlog --source-of-truth TASK-005=tenzu
+```
+
+In this example Backlog wins conflicts except for `TASK-005`, where Tenzu wins. Remove `--dry-run` to apply the changes. Comments and attachments are copied as new items and don't use this conflict rule.
+
+## Descriptions
+
+New tasks and stories copy the source description. Tenzu descriptions are read from the editor as plain text; outgoing text is written as paragraphs, saved, and re-read over a fresh connection. Set `push_descriptions = false` to prevent writes to Tenzu descriptions while still allowing imports.
+
+If Backlog stores different text after an import or update, the sync warns and records what each side actually contains. It doesn't retry or repeat the warning while both copies are unchanged.
+
+Reading rich text does not change it in Tenzu. If a push would replace formatting, lists, embeds, or other rich content, the sync warns and skips that description. To allow replacement for one task, add `--replace-rich-description TASK-005`; to allow it for all tasks, add `--replace-rich-descriptions`. This permits destructive replacement only when a description would otherwise be pushed; it does not resolve conflicts or override `push_descriptions = false`. Preview with `--dry-run` first.
+
+## Other sync rules
+
+| What | Behavior |
+|---|---|
+| Links and titles | New copies have a `[TASK-004]`[*] or `[Tz#6]`[**] prefix; originals keep their titles. A task's story URL is stored as a reference. Unlinked items with a unique matching story title (case-insensitive) link instead of creating a copy. Missing counterparts warn; nothing is deleted. |
+| Status mapping | Status and column names match case-insensitively. Under `[status_map]`, `"To Do" = ["New", "Ready"]` reads either column as To Do and pushes to New. Tasks with no matching column are not exported. |
+| Comments | New comments copy once in either direction as readable text. Rich styling is not copied. |
+| Attachments | Every run checks `backlog-attachments/<TASK-ID>/` and the linked story for new files. Name collisions on download get a numbered suffix. Uploads skip subdirectories and hidden files and are limited to 100 MiB. Edits and deletions do not propagate. A rename counts as a new file. |
+
+[*] `TASK` is replaced with what you chose as task prefix for your Backlog.md project
+
+[**] `Tz` is just an abbreviation for Tenzu, and is not configurable
+
+See [the sample config](tenzu-sync.sample.toml) for attachment settings and status mapping. Ignore the attachments folder in Git unless you intend to commit its contents.
+
+Run the offline tests from the tool checkout:
+
+```bash
+./run_tests.sh
 ```
